@@ -1,23 +1,33 @@
-# Byte-compiled / virtual environments
+# Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
+*$py.class
+
+# Virtual environments
 myenv/
 venv/
 .venv/
+env/
 
-# SQLite database & journals
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# SQLite database & temporary DB files
 *.db
+*.sqlite
+*.sqlite3
 *.db-journal
 *.db-wal
 *.db-shm
 
-# Heavy model/data artifacts (keep booster & sample CSV)
-*.parquet
-*.pkl
-*.joblib
-
-# Environment & IDE files
-.env
+# Streamlit & IDE files
+.streamlit/secrets.toml
 .vscode/
 .idea/
-*.log
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
