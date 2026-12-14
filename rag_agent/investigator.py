@@ -1,211 +1,232 @@
-import json
+from __future__ import annotations
+
+import os
+import re
 from pathlib import Path
-import sqlite3
-import sys
 from typing import Any
-import pandas as pd
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
+from dotenv import load_dotenv
 
-from db.database import DB_PATH, init_db
-from ml.scorer import DEFAULT_SAMPLE_PATH, RiskScorer
+try:
+    from groq import Groq
+except ImportError:
+    Groq = None
 
-BASE_DIR = ROOT_DIR
+
+BASE_DIR = Path(__file__).resolve().parent.parent
 POLICIES_DIR = BASE_DIR / "data" / "policies"
 
-
-def _to_safe_int(val: Any, default: int = 0) -> int:
-    if val is None or pd.isna(val):
-        return default
-    return int(val)
-
-
-def _to_safe_float(val: Any, default: float = 0.0) -> float:
-    if val is None or pd.isna(val):
-        return default
-    return float(val)
-
-
-def _resolve_hour(data: dict[str, Any]) -> int:
-    raw_hour = data.get("hour_of_day")
-    if raw_hour is not None and not pd.isna(raw_hour):
-        return int(raw_hour)
-    step_val = _to_safe_int(data.get("step"), 0)
-    return step_val % 24
+load_dotenv(BASE_DIR / ".env")
 
 
 def load_policies(policies_dir: Path = POLICIES_DIR) -> list[dict[str, str]]:
+    """Load markdown compliance policy documents from data/policies."""
     policies: list[dict[str, str]] = []
     if not policies_dir.exists():
         return policies
-    for path in sorted(policies_dir.glob("*.md")):
-        content = path.read_text(encoding="utf-8").strip()
-        if content:
-            policies.append({"filename": path.name, "content": content})
+
+    for md_file in sorted(policies_dir.glob("*.md")):
+        try:
+            content = md_file.read_text(encoding="utf-8")
+        except OSError:
+            continue
+
+        title_match = re.search(r"^#\s+(.+)$", content, flags=re.MULTILINE)
+        title = title_match.group(1).strip() if title_match else md_file.stem.replace("_", " ").title()
+        policies.append(
+            {
+                "id": md_file.stem,
+                "source": md_file.name,
+                "title": title,
+                "content": content,
+            }
+        )
     return policies
 
 
 def retrieve_relevant_policies(
     tx_data: dict[str, Any],
-    top_drivers: list[dict[str, Any]],
-    policies: list[dict[str, str]],
-    max_policies: int = 2,
+    top_drivers: list[Any] | None = None,
+    policies: list[dict[str, str]] | None = None,
+    top_k: int = 3,
 ) -> list[dict[str, str]]:
-    query_terms = set()
-    for d in top_drivers:
-        query_terms.update(str(d.get("feature", "")).lower().replace("_", " ").split())
+    """Retrieve matching policy documents using keyword and driver overlap."""
+    policy_docs = policies if policies is not None else load_policies()
+    if not policy_docs:
+        return []
 
-    if _to_safe_float(tx_data.get("newbalanceOrig"), 1.0) == 0.0:
-        query_terms.update(["drain", "balance", "zero", "account", "takeover"])
-    if _to_safe_float(tx_data.get("amount"), 0.0) >= 200000:
-        query_terms.update(["high", "value", "transfer", "cash_out", "threshold"])
-    if _to_safe_float(tx_data.get("balance_diff_dest"), 1.0) == 0.0:
-        query_terms.update(["destination", "zero", "ledger", "anomaly"])
+    query_parts = [f"{k} {v}" for k, v in tx_data.items() if v is not None]
+    if top_drivers:
+        query_parts.extend(str(d) for d in top_drivers)
 
-    hour = _resolve_hour(tx_data)
-    if 0 <= hour <= 5:
-        query_terms.update(["hours", "off", "night", "channel"])
+    query_text = " ".join(query_parts).lower()
+    tokens = {tok for tok in re.findall(r"[a-z0-9_]+", query_text) if len(tok) > 2}
 
-    scored: list[tuple[int, dict[str, str]]] = []
-    for pol in policies:
-        text_lower = pol["content"].lower()
-        score = sum(1 for term in query_terms if term and term in text_lower)
-        scored.append((score, pol))
+    scored_docs: list[tuple[int, dict[str, str]]] = []
+    for doc in policy_docs:
+        haystack = f"{doc['title']} {doc['content']}".lower()
+        score = sum(1 for tok in tokens if tok in haystack)
 
-    scored.sort(key=lambda item: item[0], reverse=True)
-    selected = [pol for score, pol in scored[:max_policies] if score > 0]
-    if not selected and policies:
-        selected = policies[:max_policies]
-    return selected
+        if any(w in query_text for w in ("velocity", "drain", "burst", "rapid", "frequency")):
+            if "drain" in doc["id"] or "velocity" in haystack:
+                score += 4
+        if any(w in query_text for w in ("night", "hour", "time", "channel", "wire", "crypto", "atm")):
+            if "transaction_types" in doc["id"] or "hour" in haystack:
+                score += 4
+        if "sar" in haystack or "suspicious" in haystack:
+            score += 1
 
+        scored_docs.append((score, doc))
 
-def save_transaction_and_investigation(
-    scored_tx: dict[str, Any],
-    matched_policies: list[dict[str, str]],
-    sar_report: str,
-    actual_fraud: int | None = None,
-    db_path: Path = DB_PATH,
-) -> tuple[int, int]:
-    init_db()
-    safe_hour = _resolve_hour(scored_tx)
+    scored_docs.sort(key=lambda item: item[0], reverse=True)
+    selected = [doc for score, doc in scored_docs[:top_k] if score > 0]
+    if not selected:
+        selected = [doc for _, doc in scored_docs[: min(top_k, len(scored_docs))]]
 
-    with sqlite3.connect(db_path, timeout=30.0, check_same_thread=False) as conn:
-        cur = conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO transactions (
-                step, hour_of_day, type_encoded, amount,
-                oldbalance_orig, newbalance_orig, balance_diff_orig,
-                oldbalance_dest, newbalance_dest, balance_diff_dest,
-                risk_score, is_flagged, actual_fraud
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                _to_safe_int(scored_tx.get("step"), 0),
-                safe_hour,
-                _to_safe_int(scored_tx.get("type_encoded"), 0),
-                _to_safe_float(scored_tx.get("amount"), 0.0),
-                _to_safe_float(scored_tx.get("oldbalanceOrg"), 0.0),
-                _to_safe_float(scored_tx.get("newbalanceOrig"), 0.0),
-                _to_safe_float(scored_tx.get("balance_diff_orig"), 0.0),
-                _to_safe_float(scored_tx.get("oldbalanceDest"), 0.0),
-                _to_safe_float(scored_tx.get("newbalanceDest"), 0.0),
-                _to_safe_float(scored_tx.get("balance_diff_dest"), 0.0),
-                _to_safe_float(scored_tx.get("risk_score"), 0.0),
-                _to_safe_int(scored_tx.get("is_flagged"), 0),
-                actual_fraud,
-            ),
+    results: list[dict[str, str]] = []
+    for doc in selected:
+        excerpt = " ".join(doc["content"].split())[:350]
+        results.append(
+            {
+                "id": doc["id"],
+                "source": doc["source"],
+                "title": doc["title"],
+                "excerpt": excerpt,
+            }
         )
-        tx_id = int(cur.lastrowid)
-
-        cur.execute(
-            """
-            INSERT INTO investigations (
-                transaction_id, top_drivers, matched_policies, sar_report
-            ) VALUES (?, ?, ?, ?)
-            """,
-            (
-                tx_id,
-                json.dumps(scored_tx.get("top_drivers", [])),
-                json.dumps([p["filename"] for p in matched_policies]),
-                sar_report,
-            ),
-        )
-        inv_id = int(cur.lastrowid)
-        conn.commit()
-    return tx_id, inv_id
+    return results
 
 
 def build_sar_draft(
-    tx_id: int,
+    tx_id: str,
     scored_tx: dict[str, Any],
+    top_drivers: list[Any],
     matched_policies: list[dict[str, str]],
 ) -> str:
-    drivers_text = ", ".join(
-        f"{d['feature']}={d['value']}" for d in scored_tx.get("top_drivers", [])
-    )
-    policy_names = ", ".join(p["filename"] for p in matched_policies) or "None"
-    risk_score = _to_safe_float(scored_tx.get("risk_score"), 0.0)
-    amount = _to_safe_float(scored_tx.get("amount"), 0.0)
-    old_orig = _to_safe_float(scored_tx.get("oldbalanceOrg"), 0.0)
-    new_orig = _to_safe_float(scored_tx.get("newbalanceOrig"), 0.0)
-    diff_dest = _to_safe_float(scored_tx.get("balance_diff_dest"), 0.0)
-    is_flagged = _to_safe_int(scored_tx.get("is_flagged"), 0)
+    """Create a deterministic Suspicious Activity Report (SAR) draft."""
+    risk_score = scored_tx.get("risk_score", 0.0)
+    is_flagged = bool(scored_tx.get("is_flagged", False))
 
-    disposition = (
-        "FREEZE_PENDING_REVIEW"
-        if risk_score >= 0.8 and new_orig == 0.0
-        else ("HOLD_AND_VERIFY" if is_flagged else "CLEAR_FALSE_POSITIVE")
-    )
+    try:
+        numeric_score = float(risk_score)
+    except (TypeError, ValueError):
+        numeric_score = 0.0
 
-    return (
-        f"SAR DRAFT | Transaction #{tx_id}\n"
-        f"- Risk Score: {risk_score} | Flagged: {is_flagged}\n"
-        f"- Amount: {amount:,.2f} | Origin Balance: {old_orig:,.2f} -> {new_orig:,.2f} | Dest Diff: {diff_dest:,.2f}\n"
-        f"- Top ML Drivers: {drivers_text}\n"
-        f"- Matched Policies: {policy_names}\n"
-        f"- Recommended Action: {disposition}"
-    )
+    if is_flagged and numeric_score >= 0.75:
+        recommended_action = "FREEZE_PENDING_REVIEW"
+    elif is_flagged or numeric_score >= 0.50:
+        recommended_action = "HOLD_AND_VERIFY"
+    else:
+        recommended_action = "CLEAR_FALSE_POSITIVE"
+
+    drivers_str = ", ".join(str(d) for d in top_drivers) if top_drivers else "No dominant feature drivers reported"
+    policy_titles = ", ".join(p.get("title", p.get("source", "Policy")) for p in matched_policies) or "Standard Compliance Review"
+
+    lines = [
+        f"SAR DRAFT — Transaction ID: {tx_id}",
+        f"Risk Score: {numeric_score:.4f} | Flagged: {'YES' if is_flagged else 'NO'}",
+        f"Recommended Action: {recommended_action}",
+        f"Top Risk Drivers: {drivers_str}",
+        f"Referenced Policies: {policy_titles}",
+        (
+            f"Summary: Transaction {tx_id} was evaluated by the Tier 1 risk scorer with score "
+            f"{numeric_score:.4f}. Key contributing signals: {drivers_str}. "
+            f"Aligned against compliance guidance ({policy_titles}); recommended disposition is {recommended_action}."
+        ),
+    ]
+    return "\n".join(lines)
 
 
-def investigate_transaction(tx: dict[str, Any], scorer: RiskScorer | None = None) -> dict[str, Any]:
-    active_scorer = scorer or RiskScorer(threshold=0.5)
-    scored = active_scorer.score_transaction(tx)
-    policies = load_policies()
-    matched = retrieve_relevant_policies(scored, scored["top_drivers"], policies)
+def _generate_groq_sar_narrative(
+    tx_id: str,
+    scored_tx: dict[str, Any],
+    top_drivers: list[Any],
+    matched_policies: list[dict[str, str]],
+    base_sar_draft: str,
+) -> str | None:
+    """Generate a grounded SAR analyst narrative using the Groq SDK; return None on fallback cases."""
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not api_key or Groq is None:
+        return None
 
-    actual_fraud = int(tx["isFraud"]) if "isFraud" in tx and pd.notna(tx["isFraud"]) else None
-    preview_sar = build_sar_draft(0, scored, matched)
-    tx_id, inv_id = save_transaction_and_investigation(
-        scored_tx=scored,
-        matched_policies=matched,
-        sar_report=preview_sar,
-        actual_fraud=actual_fraud,
-    )
-    final_sar = build_sar_draft(tx_id, scored, matched)
-    with sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False) as conn:
-        conn.execute(
-            "UPDATE investigations SET sar_report = ? WHERE id = ?",
-            (final_sar, inv_id),
+    model_name = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip()
+    policy_context = (
+        "\n".join(
+            f"- {p.get('title', p.get('source', 'Policy'))}: {p.get('excerpt', '')[:300]}"
+            for p in matched_policies
         )
-        conn.commit()
+        or "No specific policy matched."
+    )
+    drivers_text = ", ".join(str(d) for d in top_drivers) if top_drivers else "None listed"
+
+    system_msg = (
+        "You are a financial fraud compliance analyst drafting concise Suspicious Activity Report (SAR) narratives. "
+        "Use ONLY the supplied facts and policy context. Never invent amounts, dates, account IDs, or external rules."
+    )
+    user_msg = (
+        f"Transaction ID: {tx_id}\n"
+        f"Risk Score: {scored_tx.get('risk_score')}\n"
+        f"Is Flagged: {scored_tx.get('is_flagged')}\n"
+        f"Top Drivers: {drivers_text}\n"
+        f"Matched Policies:\n{policy_context}\n\n"
+        f"Deterministic Draft:\n{base_sar_draft}\n\n"
+        "Write a factual 4-6 line analyst summary explaining the risk signals, policy relevance, "
+        "and next review step."
+    )
+
+    try:
+        client = Groq(api_key=api_key, timeout=30.0)
+        completion = client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": user_msg},
+            ],
+            temperature=0.2,
+            max_tokens=800,
+        )
+        choices = completion.choices or []
+        if not choices or not choices[0].message:
+            return None
+        content = (choices[0].message.content or "").strip()
+        return content or None
+    except Exception:
+        return None
+
+
+def investigate_transaction(
+    tx_id: str,
+    tx_data: dict[str, Any],
+    scored_tx: dict[str, Any],
+    top_drivers: list[Any] | None = None,
+    investigation_id: str | None = None,
+) -> dict[str, Any]:
+    """Run policy retrieval and SAR drafting with optional Groq narrative and safe fallback."""
+    drivers = list(top_drivers) if top_drivers else list(scored_tx.get("top_drivers") or [])
+    matched_policies = retrieve_relevant_policies(tx_data=tx_data, top_drivers=drivers)
+    sar_report = build_sar_draft(
+        tx_id=tx_id,
+        scored_tx=scored_tx,
+        top_drivers=drivers,
+        matched_policies=matched_policies,
+    )
+
+    llm_narrative = _generate_groq_sar_narrative(
+        tx_id=tx_id,
+        scored_tx=scored_tx,
+        top_drivers=drivers,
+        matched_policies=matched_policies,
+        base_sar_draft=sar_report,
+    )
+    if llm_narrative:
+        sar_report = f"{sar_report}\n\nAI Analyst Narrative:\n{llm_narrative}"
 
     return {
         "transaction_id": tx_id,
-        "investigation_id": inv_id,
-        "risk_score": scored["risk_score"],
-        "is_flagged": scored["is_flagged"],
-        "top_drivers": scored["top_drivers"],
-        "matched_policies": [p["filename"] for p in matched],
-        "sar_report": final_sar,
+        "investigation_id": investigation_id,
+        "risk_score": scored_tx.get("risk_score"),
+        "is_flagged": scored_tx.get("is_flagged"),
+        "top_drivers": drivers,
+        "matched_policies": matched_policies,
+        "sar_report": sar_report,
     }
-
-
-if __name__ == "__main__":
-    sample_df = pd.read_csv(DEFAULT_SAMPLE_PATH)
-    first_row = sample_df.iloc[0].to_dict()
-    output = investigate_transaction(first_row)
-    print(output["sar_report"])
-    print("Saved IDs -> tx_id:", output["transaction_id"], "| inv_id:", output["investigation_id"])
