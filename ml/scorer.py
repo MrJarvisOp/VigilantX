@@ -30,21 +30,21 @@ class RiskScorer:
         model_path: Path = DEFAULT_MODEL_PATH,
         threshold: float = 0.5,
     ) -> None:
-        self.threshold = threshold
-        self.features = REQUIRED_FEATURES
+        self.threshold = float(threshold)
+        self.features = list(REQUIRED_FEATURES)
 
         if booster_path.exists():
             self.booster = lgb.Booster(model_file=str(booster_path))
             feature_names = self.booster.feature_name()
             if feature_names and len(feature_names) == len(REQUIRED_FEATURES):
-                self.features = feature_names
+                self.features = list(feature_names)
         else:
             import joblib
 
             bundle = joblib.load(model_path)
             if isinstance(bundle, dict):
                 sklearn_model = bundle["model"]
-                self.features = bundle.get("features", REQUIRED_FEATURES)
+                self.features = list(bundle.get("features", REQUIRED_FEATURES))
                 self.booster = getattr(sklearn_model, "booster_", sklearn_model)
             else:
                 self.booster = getattr(bundle, "booster_", bundle)
@@ -74,10 +74,12 @@ class RiskScorer:
         return df[self.features]
 
     def get_top_drivers(self, X_row: np.ndarray, top_k: int = 3) -> list[dict[str, Any]]:
-        contribs = self.booster.predict(X_row, pred_contrib=True)[0][:-1]
-        indices = np.argsort(np.abs(contribs))[::-1][:top_k]
-        drivers = []
-        for idx in indices:
+        contribs = np.asarray(self.booster.predict(X_row, pred_contrib=True)[0][:-1], dtype=float)
+        k = max(1, min(int(top_k), len(contribs), len(self.features)))
+        indices = np.argsort(np.abs(contribs))[::-1][:k]
+        drivers: list[dict[str, Any]] = []
+        for raw_idx in indices:
+            idx = int(raw_idx)
             drivers.append(
                 {
                     "feature": self.features[idx],
@@ -90,13 +92,12 @@ class RiskScorer:
     def score_transaction(self, tx: dict[str, Any]) -> dict[str, Any]:
         X_df = self._prepare_df(tx)
         X_arr = X_df.to_numpy(dtype=float)
-        # Binary objective mein lgb.Booster.predict direct probability (0 to 1) deta hai
         raw_pred = float(self.booster.predict(X_arr)[0])
         risk_score = max(0.0, min(1.0, raw_pred))
         is_flagged = int(risk_score >= self.threshold)
         top_drivers = self.get_top_drivers(X_arr, top_k=3)
 
-        prepared_row = X_df.iloc[0].to_dict()
+        prepared_row: dict[str, Any] = X_df.iloc[0].to_dict()
         prepared_row["risk_score"] = round(risk_score, 6)
         prepared_row["is_flagged"] = is_flagged
         prepared_row["top_drivers"] = top_drivers
