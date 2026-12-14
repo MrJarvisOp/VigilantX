@@ -1,0 +1,23 @@
+# Byte-compiled / virtual environments
+__pycache__/
+*.py[cod]
+myenv/
+venv/
+.venv/
+
+# SQLite database & journals
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Heavy model/data artifacts (keep booster & sample CSV)
+*.parquet
+*.pkl
+*.joblib
+
+# Environment & IDE files
+.env
+.vscode/
+.idea/
+*.log
